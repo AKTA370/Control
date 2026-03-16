@@ -1,0 +1,379 @@
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local UserInputService = game:GetService("UserInputService")
+local LP = Players.LocalPlayer
+
+-- Orion Library ロード
+local OrionLib = loadstring(game:HttpGet("https://raw.githubusercontent.com/jadpy/suki/refs/heads/main/orion"))()
+
+-- ウィンドウ作成
+local Window = OrionLib:MakeWindow({
+    Name = "列車専用スクリプト", -- UI自体の名前
+    HidePremium = false,
+    SaveConfig = true,
+    ConfigFolder = "TrainOnlyConfig"
+})
+
+-- ===== 変数定義 =====
+local AutomationEnabled = false
+local AutomationConnection = nil
+local TargetItemName = "InstrumentWoodwindOcarina"
+local SecondItemName = "FoodMayonnaise"
+
+-- Seat検知用
+local occupiedSeats = {}
+local seatConnections = {}
+local firstTimeRiders = {}
+local allSeats = {}
+
+-- ===== 関数定義 =====
+
+-- アイテム一覧取得
+local function getAllItemsWithRemote()
+    local items = {}
+    for _, obj in pairs(Workspace:GetDescendants()) do
+        if obj:IsA("RemoteFunction") and obj.Name == "HoldItemRemoteFunction" then
+            local holdPart = obj.Parent
+            if holdPart and holdPart.Name == "HoldPart" then
+                local item = holdPart.Parent
+                if item then
+                    local dropRemote = holdPart:FindFirstChild("DropItemRemoteFunction")
+                    table.insert(items, {
+                        Name = item.Name,
+                        Object = item,
+                        RemoteFunction = obj,
+                        DropRemoteFunction = dropRemote,
+                    })
+                end
+            end
+        end
+    end
+    return items
+end
+
+-- プレイヤーキャラ取得
+local function getPlayerCharacter()
+    return Workspace:FindFirstChild(LP.Name .. "_sub") or
+           Workspace:FindFirstChild(LP.Name) or
+           LP.Character
+end
+
+-- アイテム操作
+local function holdItem(itemData)
+    local char = getPlayerCharacter()
+    if char and itemData and itemData.RemoteFunction then
+        pcall(function()
+            itemData.RemoteFunction:InvokeServer(itemData.Object, char)
+        end)
+    end
+end
+
+local function useItem(itemData)
+    pcall(function()
+        local UseRemote = ReplicatedStorage:FindFirstChild("HoldEvents")
+        if UseRemote then
+            local Use = UseRemote:FindFirstChild("Use")
+            if Use then
+                Use:FireServer(itemData.Object)
+            end
+        end
+    end)
+end
+
+local function dropItemHigh(itemData)
+    local char = getPlayerCharacter()
+    if char and itemData and itemData.DropRemoteFunction then
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if root then
+            pcall(function()
+                itemData.DropRemoteFunction:InvokeServer(
+                    itemData.Object,
+                    root.CFrame * CFrame.new(0, 900, 0),
+                    Vector3.new(0, 900, 0)
+                )
+            end)
+        end
+    end
+end
+
+-- アイテムスポーン
+local function spawnItem(itemName)
+    local char = getPlayerCharacter()
+    if not char then return end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    pcall(function()
+        local SpawnToyRemote = ReplicatedStorage:FindFirstChild("MenuToys")
+        if SpawnToyRemote then
+            local SpawnFunc = SpawnToyRemote:FindFirstChild("SpawnToyRemoteFunction")
+            if SpawnFunc then
+                SpawnFunc:InvokeServer(
+                    itemName,
+                    CFrame.new(root.Position + Vector3.new(0, 900, 0)),
+                    Vector3.new(0, 0, 0)
+                )
+            end
+        end
+    end)
+end
+
+-- アイテム検索
+local function findTargetItem()
+    for _, item in pairs(getAllItemsWithRemote()) do
+        if item.Name == TargetItemName then return item end
+    end
+    return nil
+end
+
+local function findSecondItem()
+    for _, item in pairs(getAllItemsWithRemote()) do
+        if item.Name == SecondItemName then return item end
+    end
+    return nil
+end
+
+-- 自動化アクション
+local function performAutoAction(isFirstTime)
+    if isFirstTime then
+        -- 初回
+        if not findTargetItem() then spawnItem(TargetItemName) end
+        if not findSecondItem() then spawnItem(SecondItemName) end
+        task.wait(1.0)
+
+        local target = findTargetItem()
+        local second = findSecondItem()
+
+        if target then holdItem(target) task.wait(0.1) end
+        if second then holdItem(second) task.wait(0.1) end
+        if target then useItem(target) task.wait(0.1) end
+        if target then dropItemHigh(target) task.wait(0.1) end
+        if second then dropItemHigh(second) end
+    else
+        -- 2回目以降
+        local target = findTargetItem()
+        if not target then
+            spawnItem(TargetItemName)
+            task.wait(1.0)
+            target = findTargetItem()
+        end
+        if target then
+            holdItem(target)
+            task.wait(0.3)
+            dropItemHigh(target)
+        end
+    end
+end
+
+-- シート設定
+local function setupSeat(seat)
+    local conn = seat:GetPropertyChangedSignal("Occupant"):Connect(function()
+        local humanoid = seat.Occupant
+        if humanoid then
+            local player = Players:GetPlayerFromCharacter(humanoid.Parent)
+            if player then
+                occupiedSeats[seat] = player
+                if AutomationEnabled then
+                    local isFirst = not firstTimeRiders[player.UserId]
+                    if isFirst then
+                        firstTimeRiders[player.UserId] = true
+                    end
+                    performAutoAction(isFirst)
+                end
+            end
+            -- 降車検知
+            local sitConn
+            sitConn = humanoid:GetPropertyChangedSignal("Sit"):Connect(function()
+                if not humanoid.Sit and player then
+                    occupiedSeats[seat] = nil
+                    if AutomationEnabled then
+                        performAutoAction(false)
+                    end
+                    if sitConn then sitConn:Disconnect() end
+                end
+            end)
+        end
+    end)
+    seatConnections[seat] = conn
+    table.insert(allSeats, seat)
+end
+
+-- シート検知開始
+local function startSeatDetection()
+    for _, obj in pairs(Workspace:GetDescendants()) do
+        if obj:IsA("Seat") and obj.Name == "Seat" then
+            setupSeat(obj)
+        end
+    end
+    Workspace.DescendantAdded:Connect(function(obj)
+        if obj:IsA("Seat") and obj.Name == "Seat" then
+            setupSeat(obj)
+        end
+    end)
+end
+
+-- ランダム着席
+local function sitOnRandomEmptySeat()
+    local empty = {}
+    for _, seat in pairs(allSeats) do
+        if seat and seat.Parent and seat:IsA("Seat") and not seat.Occupant then
+            table.insert(empty, seat)
+        end
+    end
+    if #empty == 0 then
+        OrionLib:MakeNotification({
+            Name = "座席なし",
+            Content = "空いている座席がありません",
+            Time = 2
+        })
+        return
+    end
+
+    local seat = empty[math.random(1, #empty)]
+    local char = getPlayerCharacter()
+    if char then
+        local hum = char:FindFirstChildOfClass("Humanoid")
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if hum and root then
+            hum.Sit = false
+            task.wait(0.2)
+            root.CFrame = seat.CFrame + Vector3.new(0, 3, 0)
+            task.wait(0.2)
+            seat:Sit(hum)
+            OrionLib:MakeNotification({
+                Name = "着席",
+                Content = "ランダムな空席に座りました",
+                Time = 2
+            })
+        end
+    end
+end
+
+-- 自動化開始（自分の着席/降車）
+local function startAutomation()
+    if AutomationConnection then AutomationConnection:Disconnect() end
+    local char = getPlayerCharacter()
+    if not char then return end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+
+    AutomationConnection = hum.Seated:Connect(function(active, seat)
+        if AutomationEnabled then
+            task.wait(0.1)
+            performAutoAction(active) -- 着席なら初回扱い、降車なら2回目扱い
+        end
+    end)
+
+    if AutomationEnabled and hum.SeatPart then
+        performAutoAction(true)
+    end
+end
+
+local function stopAutomation()
+    if AutomationConnection then
+        AutomationConnection:Disconnect()
+        AutomationConnection = nil
+    end
+end
+
+-- ===== UI構築（列車タブのみ） =====
+local TrainTab = Window:MakeTab({
+    Name = "列車", -- タブの名前
+    Icon = "rbxassetid://4483345998",
+    PremiumOnly = false
+})
+
+-- 座席操作セクション
+TrainTab:AddSection({
+    Name = "座席操作"
+})
+
+TrainTab:AddButton({
+    Name = "ランダムな空席に座る",
+    Callback = sitOnRandomEmptySeat
+})
+
+-- 自動化設定セクション
+TrainTab:AddSection({
+    Name = "自動化設定"
+})
+
+TrainTab:AddToggle({
+    Name = "自動化を有効化",
+    Default = false,
+    Callback = function(value)
+        AutomationEnabled = value
+        if value then
+            startAutomation()
+            startSeatDetection()
+            OrionLib:MakeNotification({
+                Name = "自動化ON",
+                Content = "乗車/降車時に" .. TargetItemName .. "を自動操作",
+                Time = 3
+            })
+        else
+            stopAutomation()
+            OrionLib:MakeNotification({
+                Name = "自動化OFF",
+                Content = "停止しました",
+                Time = 2
+            })
+        end
+    end
+})
+
+TrainTab:AddParagraph("自動化の動作", "乗車/降車時に " .. TargetItemName .. " を出現→保持→使用→廃棄。初回のみ " .. SecondItemName .. " も出現。")
+
+-- 便利機能セクション
+TrainTab:AddSection({
+    Name = "PC用 便利機能"
+})
+
+TrainTab:AddButton({
+    Name = "vFly GUI起動",
+    Callback = function()
+        pcall(function()
+            loadstring(game:HttpGet('https://raw.githubusercontent.com/makkurokurosukescript/VFly-gui/refs/heads/main/VFly%20gui'))()
+        end)
+    end
+})
+
+TrainTab:AddParagraph("vFly GUI", "WASD+QE飛行、Noclip機能付き。")
+
+-- ===== 初期化 =====
+OrionLib:Init()
+
+-- アンチ爆発（任意）
+local antiExplosionConn
+local function setupAntiExplosion(char)
+    if not char then return end
+    local hum = char:WaitForChild("Humanoid", 5)
+    if not hum then return end
+    local ragdolled = hum:FindFirstChild("Ragdolled")
+    if ragdolled and ragdolled:IsA("BoolValue") then
+        if antiExplosionConn then antiExplosionConn:Disconnect() end
+        antiExplosionConn = ragdolled:GetPropertyChangedSignal("Value"):Connect(function()
+            local anchored = ragdolled.Value
+            for _, part in ipairs(char:GetChildren()) do
+                if part:IsA("BasePart") then
+                    part.Anchored = anchored
+                end
+            end
+        end)
+    end
+end
+
+-- 起動時処理
+task.spawn(function()
+    task.wait(1)
+    startSeatDetection()
+    if AutomationEnabled then startAutomation() end
+    if LP.Character then setupAntiExplosion(LP.Character) end
+end)
+
+LP.CharacterAdded:Connect(function(char)
+    task.wait(1)
+    if AutomationEnabled then startAutomation() end
+    setupAntiExplosion(char)
+end)
